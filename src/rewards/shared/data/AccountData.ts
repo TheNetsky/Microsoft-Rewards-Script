@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { HttpError, isTerminalHttpError } from '../../../network/HttpError'
 import { browserTimeout } from '../../../browser/BrowserTiming'
 import { mapApiDashboard, mapFlyoutDashboard } from './DashboardMapper'
@@ -14,6 +15,10 @@ import { ServerActions } from '../http/ServerActions'
 import { mergeAccountInfo } from '../parsers/NormalizeRewards'
 import { accountReset } from '../AccountReset'
 import { observePunchCard } from '../PunchCardProgress'
+
+const DASHBOARD_FETCH_ROUNDS = 3
+const DASHBOARD_RETRY_DELAY_MS = 2000
+const COOKIE_SYNC_TIMEOUT_MS = 5000
 
 type UserDataTransport = 'node-http' | 'in-page'
 
@@ -32,6 +37,26 @@ export class AccountData implements AccountDataSource {
     }
 
     async getDashboardData(): Promise<RewardsState> {
+        let lastError: unknown
+        for (let round = 1; round <= DASHBOARD_FETCH_ROUNDS; round++) {
+            try {
+                return await this.getDashboardDataPass(round === DASHBOARD_FETCH_ROUNDS)
+            } catch (error) {
+                this.bot.signal.throwIfAborted()
+                lastError = error
+                if (round === DASHBOARD_FETCH_ROUNDS) break
+                this.bot.logger.warn(
+                    this.bot.isMobile,
+                    'GET-DASHBOARD-DATA',
+                    `Dashboard data fetch failed; retrying | round=${round}/${DASHBOARD_FETCH_ROUNDS} | message=${this.errorMessage(error)}`
+                )
+                await delay(DASHBOARD_RETRY_DELAY_MS, undefined, { signal: this.bot.signal })
+            }
+        }
+        throw lastError
+    }
+
+    private async getDashboardDataPass(reportFailure = true): Promise<RewardsState> {
         const errors: unknown[] = []
         const failures: string[] = []
         const deadline = Date.now() + browserTimeout(this.bot)
@@ -63,7 +88,7 @@ export class AccountData implements AccountDataSource {
         }
 
         const message = `Rewards user data unavailable | ${failures.join(' | ')}`
-        this.bot.logger.error(this.bot.isMobile, 'GET-DASHBOARD-DATA', message)
+        if (reportFailure) this.bot.logger.error(this.bot.isMobile, 'GET-DASHBOARD-DATA', message)
         throw new AggregateError(errors, message)
     }
 
@@ -73,7 +98,13 @@ export class AccountData implements AccountDataSource {
         via: UserDataTransport,
         deadline: number
     ): Promise<RewardsState> {
-        if (via === 'node-http' && this.bot.activePage) await this.bot.sessionState.synchronize('GET-DASHBOARD-DATA')
+        if (via === 'node-http' && this.bot.activePage) {
+            const syncTimeout = Math.min(COOKIE_SYNC_TIMEOUT_MS, Math.max(250, deadline - Date.now()))
+            await Promise.race([
+                this.bot.sessionState.synchronize('GET-DASHBOARD-DATA'),
+                delay(syncTimeout, undefined, { signal: this.bot.signal }).then(() => false)
+            ]).catch(() => false)
+        }
         this.bot.signal.throwIfAborted()
         const origin = new URL(url).origin
         const headers = {
