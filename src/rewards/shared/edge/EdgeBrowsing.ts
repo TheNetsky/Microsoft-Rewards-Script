@@ -6,6 +6,7 @@ import type { Page } from 'patchright'
 import { BrowserTaskPage } from '../../../browser/BrowserTaskPage'
 import { URLs } from '../../../constants/urls'
 import { localeRequestHeaders } from '../../../network/RequestHeaders'
+import { mergeRequestHeaders } from '../../../network/HttpClient'
 import type { BotContext } from '../../../core/BotContext'
 import type { PageSnapshot, ParsedOffer, StreakState } from '../parsers/RewardsPageParser'
 import type { AppDashboardData, Promotion } from '../../app/types/AppDashboardData'
@@ -297,6 +298,10 @@ export class EdgeBrowsing extends BaseActivity {
                 }
             }
             if (!offer) {
+                const variant = await this.readBrowserActivationSnapshot()
+                if (variant) offer = this.findActivationTarget(variant)
+            }
+            if (!offer) {
                 const streak = snapshot ? this.findStreak(snapshot.streaks) : this.findStreak()
                 if (streak?.isEnabled) return activationOutcome('already-active', 'already-active')
                 if (streak) return activationOutcome('unconfirmed', 'activation-metadata-missing')
@@ -451,11 +456,43 @@ export class EdgeBrowsing extends BaseActivity {
         return response.data
     }
 
+    private async readBrowserActivationSnapshot(): Promise<PageSnapshot | null> {
+        try {
+            const response = await this.bot.sessionState.browserRequest<string>({
+                url: URLs.rewards.earn,
+                method: 'GET',
+                headers: mergeRequestHeaders(
+                    {
+                        ...localeRequestHeaders(this.bot.accountLocale.acceptLanguage),
+                        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                        'Cache-Control': 'no-cache'
+                    },
+                    this.bot.browser.userAgentManager.getRequestHeaders(this.bot.isMobile)
+                ),
+                responseType: 'text',
+                retries: 0
+            })
+            if (response.status < 200 || response.status >= 300 || typeof response.data !== 'string') return null
+            return this.bot.pageParser.snapshotPage(response.data)
+        } catch (error) {
+            this.bot.logger.debug(
+                this.bot.isMobile,
+                LOG_TAG,
+                `Browser-variant activation read failed | ${error instanceof Error ? error.message : String(error)}`
+            )
+            return null
+        }
+    }
+
     private async confirmActivation(offerId: string, page?: Page): Promise<boolean | null> {
         try {
-            const snapshot = page
+            let snapshot = page
                 ? this.bot.pageParser.snapshotPage(await this.readActivationHtml(page))
                 : await this.bot.rewards.refreshEarnSnapshot()
+            if (snapshot && !snapshot.streaks.some(streak => this.isEdgeBrowsingPartner(streak.partner))) {
+                const variant = await this.readBrowserActivationSnapshot()
+                if (variant) snapshot = variant
+            }
             if (!snapshot) return null
 
             if (!page) this.bot.reactSnapshot = snapshot
