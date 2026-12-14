@@ -42,6 +42,25 @@ export class BrowserReadToEarn extends BaseActivity {
         const source = this.bot.requirePage(true)
         const task = await BrowserTaskPage.create(source)
         const seenArticles = new Set<string>()
+        let closeTaskPromise: Promise<void> | undefined
+        const closeTask = (): Promise<void> => {
+            closeTaskPromise ??= task.close().catch(error => {
+                this.bot.logger.debug(
+                    true,
+                    'READ-TO-EARN',
+                    `Could not close MSN reading page | ${error instanceof Error ? error.message : String(error)}`
+                )
+            })
+            return closeTaskPromise
+        }
+        let fallingBack = false
+        const fallbackAfterClose = async (browserError?: unknown): Promise<ActivityResult> => {
+            // The API fallback runs through the long read delays; release the
+            // MSN task page before waiting instead of holding it in finally.
+            await closeTask()
+            fallingBack = true
+            return await this.fallback(promotion, browserReads, browserPoints, browserPointsKnown, browserError)
+        }
 
         try {
             await this.openFeed(task.page)
@@ -59,7 +78,7 @@ export class BrowserReadToEarn extends BaseActivity {
                         'READ-TO-EARN',
                         'No unused MSN feed article card was available; falling back to the app API'
                     )
-                    return await this.fallback(promotion, browserReads, browserPoints, browserPointsKnown)
+                    return await fallbackAfterClose()
                 }
 
                 seenArticles.add(article.key)
@@ -80,7 +99,7 @@ export class BrowserReadToEarn extends BaseActivity {
                         'MSN feed article could not be read; trying the app API instead'
                     )
                     this.bot.logger.debug(true, 'READ-TO-EARN', error instanceof Error ? error : String(error))
-                    return await this.fallback(promotion, browserReads, browserPoints, browserPointsKnown)
+                    return await fallbackAfterClose()
                 }
 
                 const verified = await this.bot.appPlatform.verifyActivity(before, {}, this.bot.appIdentity.channel, {
@@ -123,7 +142,7 @@ export class BrowserReadToEarn extends BaseActivity {
                             ` | reason=${verified.reason}`
                     )
                     if (unverifiedReads >= MAX_UNVERIFIED_BROWSER_READS) {
-                        return await this.fallback(promotion, browserReads, browserPoints, browserPointsKnown)
+                        return await fallbackAfterClose()
                     }
                     await this.ensureFeed(task.page)
                     continue
@@ -158,20 +177,21 @@ export class BrowserReadToEarn extends BaseActivity {
                         'READ-TO-EARN',
                         'Browser read was verified but the offer could not be refreshed; using API fallback to reconcile state'
                     )
-                    return await this.fallback(promotion, browserReads, browserPoints, browserPointsKnown)
+                    return await fallbackAfterClose()
                 }
 
                 await this.ensureFeed(task.page)
             }
 
-            return await this.fallback(promotion, browserReads, browserPoints, browserPointsKnown)
+            return await fallbackAfterClose()
         } catch (error) {
             this.bot.signal.throwIfAborted()
+            if (fallingBack) throw error
             this.bot.logger.info(true, 'READ-TO-EARN', 'Browser Read to Earn unavailable; trying the app API instead')
             this.bot.logger.debug(true, 'READ-TO-EARN', error instanceof Error ? error : String(error))
-            return await this.fallback(promotion, browserReads, browserPoints, browserPointsKnown, error)
+            return await fallbackAfterClose(error)
         } finally {
-            await task.close()
+            await closeTask()
         }
     }
 
@@ -213,9 +233,16 @@ export class BrowserReadToEarn extends BaseActivity {
     private async openFeed(page: Page): Promise<void> {
         const locale = this.normalizedLocale()
         const urls = [...new Set([`${MSN_ORIGIN}/${locale}`, `${MSN_ORIGIN}/en-us`, `${MSN_ORIGIN}/`])]
+        // The MSN homepage is a client-rendered app; wait for a visible article
+        // heading within one optional timeout in total instead of once per URL.
+        // Navigation keeps the normal navigation timeout; only rendering shares
+        // this budget.
+        let deadline: number | undefined
         let lastError: unknown
 
         for (const url of urls) {
+            this.bot.signal.throwIfAborted()
+            if (deadline !== undefined && deadline - Date.now() <= 0) break
             try {
                 const response = await page.goto(url, {
                     waitUntil: 'domcontentloaded',
@@ -223,16 +250,17 @@ export class BrowserReadToEarn extends BaseActivity {
                 })
                 if (response && !response.ok()) throw new Error(`MSN returned status ${response.status()}`)
                 await this.bot.browser.utils.dismissMessages(page)
+                deadline ??= Date.now() + browserTimeout(this.bot, 'optional')
+                const waitMs = deadline - Date.now()
+                if (waitMs <= 0) throw new Error('MSN feed did not render within the timeout')
                 await page
-                    .locator(FEED_CARD_SELECTOR)
+                    .locator(`${FEED_CARD_SELECTOR} ${FEED_HEADING_SELECTOR}:visible`)
                     .first()
-                    .waitFor({ state: 'attached', timeout: browserTimeout(this.bot, 'optional') })
-                if (await this.hasFeedArticle(page)) {
-                    this.bot.logger.debug(true, 'READ-TO-EARN', `MSN feed ready | url=${page.url()}`)
-                    return
-                }
-                throw new Error('MSN homepage contained no rendered article cards')
+                    .waitFor({ state: 'visible', timeout: waitMs })
+                this.bot.logger.debug(true, 'READ-TO-EARN', `MSN feed ready | url=${page.url()}`)
+                return
             } catch (error) {
+                this.bot.signal.throwIfAborted()
                 lastError = error
             }
         }
